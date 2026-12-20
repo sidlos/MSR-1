@@ -1,12 +1,12 @@
 # Apollo MSR-1 with the CO2 Travel Light, for import into a device YAML through
 # github://sidlos/MSR-1/Integrations/ESPHome/MSR-1_Travel.yaml@main
 #
-# Everything comes from Apollo's MSR-1.yaml. This file adds the CO2 light and
-# takes out Apollo's own updater, which would replace this firmware with the
+# Everything comes from Apollo's MSR-1.yaml. This file adds the CO2 light
+# and chime and takes out Apollo's own updater, which would replace this firmware with the
 # stock one. Updates are installed from ESPHome Device Builder instead.
 
 substitutions:
-  co2_light_version: "2"
+  co2_light_version: "4"
   # No firmware is published here. The updater has to have some address, and this
   # way it can never be Apollo's.
   ota_stable_manifest: "https://sidlos.github.io/MSR-1/firmware-travel/manifest.json"

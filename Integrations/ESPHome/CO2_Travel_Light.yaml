@@ -1,10 +1,15 @@
 # CO2 Travel Light for the Apollo MSR-1
 #
-# Away from the home Wi-Fi, the RGB LED shows the CO2 level. At home the LED is
-# left to Home Assistant, exactly as in Apollo's own firmware.
+# Away from the home Wi-Fi, the RGB LED shows the CO2 level and the buzzer chimes
+# when it is high. At home both are left to Home Assistant, exactly as in Apollo's
+# own firmware.
+#
+# Away from home it also calibrates the CO2 sensor to 420 ppm when it has been taken
+# outdoors. At home that is left to Home Assistant too.
 #
 # Needs Core.yaml (ids: co2, rgb_light, startup_light_blink, cycleCounter,
-# ink_ha_connected). See CO2_Travel_Light.md.
+# ink_ha_connected, scd40, bme280temperature, set_SCD40_calibrate, and its rtttl
+# buzzer). See CO2_Travel_Light.md.
 
 substitutions:
   # Name of the home Wi-Fi. Must be set by the device YAML:
@@ -12,6 +17,15 @@ substitutions:
   co2_light_home_ssid: ""
   # Blink (1 s on, 1 s off) from this CO2 level up. 0 = never blink.
   co2_light_alert_ppm: "1500"
+  # Chime above this CO2 level, at most once per interval. 0 ppm = never chime.
+  co2_buzzer_ppm: "1100"
+  co2_buzzer_interval_min: "5"
+  # The chime, in RTTTL: two short notes.
+  co2_buzzer_song: "co2:d=8,o=6,b=140:g,e"
+  # Outdoor calibration: largest correction it may make, in ppm.
+  co2_autocal_max_offset: "80"
+  # Played after an outdoor calibration: three rising notes.
+  co2_autocal_song: "cal:d=8,o=6,b=140:c,e,g"
   # How long the sensor has to be away from the home Wi-Fi before the LED takes over.
   co2_light_away_delay_s: "30"
   # At home, reboot when Home Assistant stays disconnected this long. 0 = never.
@@ -34,6 +48,170 @@ switch:
     restore_mode: RESTORE_DEFAULT_ON
     optimistic: true
     entity_category: "config"
+  - platform: template
+    name: "CO2 Travel Buzzer"
+    id: co2_travel_buzzer
+    icon: mdi:bell-ring
+    restore_mode: RESTORE_DEFAULT_ON
+    optimistic: true
+    entity_category: "config"
+  - platform: template
+    name: "CO2 Travel Auto Calibration"
+    id: co2_travel_autocal
+    icon: mdi:tune-vertical
+    restore_mode: RESTORE_DEFAULT_ON
+    optimistic: true
+    entity_category: "config"
+
+globals:
+  # Away from the home Wi-Fi long enough for this package to be in charge.
+  - id: co2_travel_away
+    type: bool
+    restore_value: no
+    initial_value: "false"
+  # Taken outdoors, waiting for the readings to settle before calibrating. The LED is cyan.
+  - id: co2_travel_outdoors
+    type: bool
+    restore_value: no
+    initial_value: "false"
+  # millis() of the last outdoor calibration, 0 = none. The LED is white for a minute after it.
+  - id: co2_travel_calibrated_at
+    type: uint32_t
+    restore_value: no
+    initial_value: "0"
+
+script:
+  - id: co2_travel_chime
+    then:
+      - rtttl.play: "${co2_buzzer_song}"
+  - id: co2_travel_calibrate
+    then:
+      - button.press: set_SCD40_calibrate
+      - rtttl.play: "${co2_autocal_song}"
+
+# Outdoor calibration, in two steps.
+# 1. Noticing it is outdoors: the reading falls from a stuffy room's level to about
+#    420 ppm within minutes and stays there. Airing a room is slower, and a breath on
+#    the sensor is a short spike, not a level that was held before the fall.
+# 2. Calibrating: a warm sensor taken out into the cold keeps reading lower as it
+#    cools, for 15 minutes or more, and the CO2 cell lags the BME280. So it waits
+#    until neither CO2 nor temperature trends any more over 8 minutes.
+sensor:
+  - id: !extend scd40
+    co2:
+      on_value:
+        - lambda: |-
+            static const int STEADY = 5;         // readings (one a minute) that must agree outdoors
+            static const int BEFORE = 5;         // readings that must have been high before the fall
+            static const int MAX_FALL = 5;       // readings the fall may take in between
+            static const float STEADY_SPAN = 30; // ppm, largest difference within STEADY to notice it
+            static const float MIN_DROP = 200;   // ppm
+            static const float HELD = 0.7;       // lowest/highest excess within BEFORE, rules out a decay
+            static const int SETTLE = 8;            // readings whose trend must be flat to calibrate
+            static const float SETTLED_CO2 = 1.0;   // ppm per minute
+            static const float SETTLED_TEMP = 0.1;  // degrees C per minute
+            static const float BACK_INSIDE = 50;    // ppm above the lowest outdoor reading: taken back inside
+            static const uint32_t MAX_WAIT = 40 * 60000UL;
+            static const float OUTDOORS = 420;   // ppm, what set_SCD40_calibrate calibrates to
+            static const int SIZE = STEADY + MAX_FALL + BEFORE;
+            static float history[SIZE], temps[SIZE];  // newest first
+            static int count = 0;
+            static uint32_t last = 0, outdoors_since = 0;
+            static float outdoors_level = 0;
+
+            const uint32_t now = millis();
+            if (std::isnan(x) || now - last > 150000UL)
+              count = 0;  // a gap: the readings no longer follow each other
+            last = now;
+            if (std::isnan(x))
+              return;
+            for (int i = SIZE - 1; i > 0; i--) {
+              history[i] = history[i - 1];
+              temps[i] = temps[i - 1];
+            }
+            history[0] = x;
+            temps[0] = id(bme280temperature).state;
+            if (count < SIZE)
+              count++;
+
+            auto stop_waiting = [](const char *why) {
+              if (id(co2_travel_outdoors))
+                ESP_LOGI("co2_light", "Not calibrating: %s", why);
+              id(co2_travel_outdoors) = false;
+            };
+            if (!id(co2_travel_away) || !id(co2_travel_autocal).state) {
+              stop_waiting("at home or switched off");
+              return;
+            }
+            if (count < STEADY)
+              return;
+
+            // Change per reading (per minute) over the newest SETTLE values, least squares.
+            auto trend = [](const float *values) {
+              float sx = 0, sy = 0, sxx = 0, sxy = 0;
+              for (int i = 0; i < SETTLE; i++) {
+                const float t = -i;  // newest first
+                sx += t;
+                sy += values[i];
+                sxx += t * t;
+                sxy += t * values[i];
+              }
+              return (SETTLE * sxy - sx * sy) / (SETTLE * sxx - sx * sx);
+            };
+
+            // Span (largest minus smallest) and average of the newest STEADY values.
+            auto steady = [](const float *values, float &average) {
+              float low = values[0], high = values[0], sum = 0;
+              for (int i = 0; i < STEADY; i++) {
+                low = std::min(low, values[i]);
+                high = std::max(high, values[i]);
+                sum += values[i];
+              }
+              average = sum / STEADY;
+              return high - low;
+            };
+            float level, temp;
+            const float co2_span = steady(history, level);
+            steady(temps, temp);
+            const bool near = fabsf(level - OUTDOORS) <= ${co2_autocal_max_offset};
+
+            if (!id(co2_travel_outdoors)) {
+              if (count < STEADY + BEFORE || co2_span > STEADY_SPAN || !near)
+                return;
+              for (int start = STEADY; start + BEFORE <= count; start++) {
+                float before = history[start], peak = history[start];
+                for (int i = start; i < start + BEFORE; i++) {
+                  before = std::min(before, history[i]);
+                  peak = std::max(peak, history[i]);
+                }
+                if (before < level + MIN_DROP || before - level < HELD * (peak - level))
+                  continue;
+                ESP_LOGI("co2_light", "Outdoors: fell from %.0f to %.0f ppm, waiting for the readings to settle",
+                         before, level);
+                id(co2_travel_outdoors) = true;
+                outdoors_since = now;
+                outdoors_level = level;
+                break;
+              }
+              if (!id(co2_travel_outdoors))
+                return;
+            }
+
+            outdoors_level = std::min(outdoors_level, x);  // lowest reading outdoors
+            if (x > outdoors_level + BACK_INSIDE || now - outdoors_since > MAX_WAIT) {
+              stop_waiting(x > outdoors_level + BACK_INSIDE ? "taken back inside" : "readings did not settle");
+              count = 0;
+              return;
+            }
+            // NAN temperature (a failed BME280) never counts as settled.
+            const float co2_trend = trend(history), temp_trend = trend(temps);
+            if (!(fabsf(co2_trend) <= SETTLED_CO2) || !(fabsf(temp_trend) <= SETTLED_TEMP) || !near)
+              return;
+            ESP_LOGI("co2_light", "Settled at %.0f ppm and %.1f C, calibrating to %.0f", level, temp, OUTDOORS);
+            id(co2_travel_outdoors) = false;
+            count = 0;
+            id(co2_travel_calibrated_at) = now;
+            id(co2_travel_calibrate).execute();
 
 number:
   - platform: template
@@ -62,7 +240,9 @@ interval:
               {1000, 255, 0, 0},     // red
               {1300, 130, 0, 255},   // violet
           };
-          static const Step WAITING = {0, 0, 0, 255};  // blue: no measurement yet
+          static const Step WAITING = {0, 0, 0, 255};         // blue: no measurement yet
+          static const Step CALIBRATED = {0, 255, 180, 120};  // white: just calibrated outdoors
+          static const Step SETTLING = {0, 0, 255, 255};      // cyan: outdoors, waiting to calibrate
 
           static_assert(sizeof("${co2_light_home_ssid}") > 1,
                         "CO2_Travel_Light: set co2_light_home_ssid in the device YAML");
@@ -71,6 +251,8 @@ interval:
           static uint32_t alone_since = 0;
           static const Step *shown = nullptr;  // nullptr: the LED is not ours
           static bool lit = false;
+          static bool chimed = false;
+          static uint32_t chimed_at = 0;
 
           const uint32_t now = millis();
           auto *wifi = wifi::global_wifi_component;
@@ -95,6 +277,17 @@ interval:
           const bool intro =
               id(startup_light_blink).state && id(cycleCounter) < 30 && !id(ink_ha_connected).state;
           const bool away = !home && now - away_since >= ${co2_light_away_delay_s} * 1000UL;
+          const float ppm = id(co2).state;  // NAN until the first measurement
+          id(co2_travel_away) = away;
+
+          const float chime_above = ${co2_buzzer_ppm};
+          if (away && !intro && id(co2_travel_buzzer).state && chime_above > 0 && ppm > chime_above &&
+              (!chimed || now - chimed_at >= ${co2_buzzer_interval_min} * 60000UL)) {
+            ESP_LOGI("co2_light", "CO2 %.0f ppm: chime", ppm);
+            chimed = true;
+            chimed_at = now;
+            id(co2_travel_chime).execute();
+          }
 
           if (!away || intro || !id(co2_travel_light).state) {
             if (shown != nullptr) {
@@ -105,7 +298,6 @@ interval:
             return;
           }
 
-          const float ppm = id(co2).state;
           const Step *step = &WAITING;
           if (!std::isnan(ppm)) {
             step = &SCALE[0];
@@ -115,8 +307,16 @@ interval:
             }
           }
 
+          const uint32_t calibrated_at = id(co2_travel_calibrated_at);
+          const bool calibrated = calibrated_at != 0 && now - calibrated_at < 60000UL;
+          const bool settling = id(co2_travel_outdoors);
+          if (calibrated)
+            step = &CALIBRATED;
+          else if (settling)
+            step = &SETTLING;
+
           const float alert = ${co2_light_alert_ppm};
-          const bool blink = alert > 0 && ppm >= alert;
+          const bool blink = !calibrated && !settling && alert > 0 && ppm >= alert;
           lit = !blink || !lit;
 
           if (step != shown) {
